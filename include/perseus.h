@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct PerseusNetherNet PerseusNetherNet;
+typedef struct PerseusNetherNetClient PerseusNetherNetClient;
 
 typedef enum PerseusStatus {
     PERSEUS_OK = 0,
@@ -19,7 +20,11 @@ typedef enum PerseusStatus {
     PERSEUS_ERR_BUFFER_TOO_SMALL = -5,
     PERSEUS_ERR_INVALID_OFFER = -6,
     PERSEUS_ERR_FAILED = -7,
-    PERSEUS_ERR_SEND_QUEUE_FULL = -8
+    PERSEUS_ERR_SEND_QUEUE_FULL = -8,
+    PERSEUS_ERR_TIMEOUT = -9,
+    PERSEUS_ERR_NOT_CONNECTED = -10,
+    PERSEUS_ERR_REJECTED = -11,
+    PERSEUS_ERR_CANCELED = -12
 } PerseusStatus;
 
 typedef enum PerseusChannel {
@@ -159,6 +164,69 @@ int32_t perseus_nethernet_get_ports(
     const PerseusNetherNet *handle,
     PerseusPorts *out_ports
 );
+
+typedef void (*PerseusClientDataCallback)(
+    uint8_t channel,
+    const uint8_t *data,
+    size_t len,
+    void *user_data
+);
+
+typedef void (*PerseusClientStateCallback)(
+    uint8_t event,
+    void *user_data
+);
+
+int32_t perseus_nethernet_client_create(
+    uint64_t network_id,
+    const char *rtc_address,
+    PerseusNetherNetClient **out_handle
+);
+
+void perseus_nethernet_client_destroy(PerseusNetherNetClient *handle);
+
+int32_t perseus_nethernet_client_set_data_callback(
+    PerseusNetherNetClient *handle,
+    PerseusClientDataCallback callback,
+    void *user_data
+);
+
+int32_t perseus_nethernet_client_set_state_callback(
+    PerseusNetherNetClient *handle,
+    PerseusClientStateCallback callback,
+    void *user_data
+);
+
+int32_t perseus_nethernet_client_connect_http(
+    PerseusNetherNetClient *handle,
+    const char *uri,
+    uint8_t verify_tls,
+    uint32_t timeout_ms
+);
+
+int32_t perseus_nethernet_client_connect_lan(
+    PerseusNetherNetClient *handle,
+    uint64_t remote_id,
+    const char *address,
+    uint32_t timeout_ms
+);
+
+int32_t perseus_nethernet_client_send(
+    PerseusNetherNetClient *handle,
+    uint8_t channel,
+    const uint8_t *data,
+    size_t len
+);
+
+int32_t perseus_nethernet_client_send_batch(
+    PerseusNetherNetClient *handle,
+    uint8_t channel,
+    const PerseusSlice *slices,
+    size_t count,
+    size_t *sent_out
+);
+
+void perseus_nethernet_client_disconnect(PerseusNetherNetClient *handle);
 
 #ifdef __cplusplus
 }

@@ -2,8 +2,12 @@ const std = @import("std");
 const Perseus = @import("Perseus");
 
 const NetherNet = Perseus.Network.NetherNet.NetherNet;
+const NetherNetClient = Perseus.Network.NetherNet.NetherNetClient;
 const ServerAdvertisement = Perseus.Network.NetherNet.ServerAdvertisement;
 const NetherNetSignalingOptions = Perseus.Network.NetherNet.NetherNetSignalingOptions;
+const NetherNetClientOptions = Perseus.Network.NetherNet.NetherNetClientOptions;
+const HttpConnectOptions = Perseus.Network.NetherNet.HttpConnectOptions;
+const LanConnectOptions = Perseus.Network.NetherNet.LanConnectOptions;
 const NetherNetDataChannel = Perseus.Network.NetherNet.NetherNetDataChannel;
 const NetherNetPeerEvent = Perseus.Network.NetherNet.NetherNetPeerEvent;
 
@@ -19,6 +23,10 @@ pub const Status = enum(i32) {
     invalid_offer = -6,
     failed = -7,
     send_queue_full = -8,
+    timeout = -9,
+    not_connected = -10,
+    rejected = -11,
+    canceled = -12,
 };
 
 pub const DataCallback = *const fn (
@@ -33,6 +41,18 @@ pub const DataCallback = *const fn (
 pub const StateCallback = *const fn (
     remote_id: u64,
     connection_id: u64,
+    event: u8,
+    user_data: ?*anyopaque,
+) callconv(.c) void;
+
+pub const ClientDataCallback = *const fn (
+    channel: u8,
+    data: [*]const u8,
+    len: usize,
+    user_data: ?*anyopaque,
+) callconv(.c) void;
+
+pub const ClientStateCallback = *const fn (
     event: u8,
     user_data: ?*anyopaque,
 ) callconv(.c) void;
@@ -104,6 +124,42 @@ pub const NetherNetHandle = struct {
     }
 };
 
+pub const NetherNetClientHandle = struct {
+    const destroyingBit: u64 = 1 << 63;
+
+    threaded: std.Io.Threaded,
+    lifecycle: std.Io.Mutex = .init,
+    callDone: std.Io.Condition = .init,
+    callState: std.atomic.Value(u64) = .init(0),
+    client: NetherNetClient,
+    callback: std.atomic.Value(?ClientDataCallback) = .init(null),
+    userData: std.atomic.Value(?*anyopaque) = .init(null),
+    stateCallback: std.atomic.Value(?ClientStateCallback) = .init(null),
+    stateUserData: std.atomic.Value(?*anyopaque) = .init(null),
+
+    fn enterCall(self: *NetherNetClientHandle) bool {
+        var cur = self.callState.load(.acquire);
+        while (true) {
+            if ((cur & destroyingBit) != 0) return false;
+            if (self.callState.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |updated| {
+                cur = updated;
+            } else {
+                return true;
+            }
+        }
+    }
+
+    fn leaveCall(self: *NetherNetClientHandle) void {
+        const prev = self.callState.fetchSub(1, .acq_rel);
+        if ((prev & destroyingBit) != 0 and (prev & ~destroyingBit) == 1) {
+            const io = self.threaded.io();
+            self.lifecycle.lockUncancelable(io);
+            self.callDone.signal(io);
+            self.lifecycle.unlock(io);
+        }
+    }
+};
+
 fn dupeCString(value: ?[*:0]const u8) ![]u8 {
     const slice = if (value) |ptr| std.mem.span(ptr) else "";
     return allocator.dupe(u8, slice);
@@ -145,10 +201,20 @@ fn mapError(err: anyerror) i32 {
         error.OutOfMemory => Status.out_of_memory,
         error.PeerNotFound => Status.peer_not_found,
         error.ChannelNotOpen => Status.channel_not_open,
-        error.BufferTooSmall, error.NoSpaceLeft => Status.buffer_too_small,
-        error.InvalidOffer, error.InvalidSdp => Status.invalid_offer,
-        error.InvalidIdentityPath => Status.invalid_argument,
+        error.BufferTooSmall, error.NoSpaceLeft, error.ResponseTooLarge => Status.buffer_too_small,
+        error.InvalidOffer, error.InvalidAnswer, error.InvalidSdp => Status.invalid_offer,
+        error.InvalidIdentityPath,
+        error.InvalidArgument,
+        error.InvalidUri,
+        error.InvalidHostName,
+        error.AlreadyStarted,
+        error.NotStarted,
+        => Status.invalid_argument,
         error.SendQueueFull => Status.send_queue_full,
+        error.Timeout => Status.timeout,
+        error.NotConnected, error.PeerNotConnected => Status.not_connected,
+        error.ConnectionRejected, error.SignalingRejected => Status.rejected,
+        error.Canceled => Status.canceled,
         else => Status.failed,
     });
 }
@@ -406,17 +472,13 @@ pub export fn perseus_nethernet_send(
     return @backingInt(Status.ok);
 }
 
-pub export fn perseus_nethernet_send_batch(
-    handle: ?*NetherNetHandle,
-    remote_id: u64,
-    connection_id: u64,
-    channel: u8,
+fn sendSlicesBatch(
     slices: ?[*]const PerseusSlice,
     count: usize,
     sent_out: ?*usize,
-) callconv(.c) i32 {
-    const h = handle orelse return @backingInt(Status.invalid_argument);
-    const ch = decodeChannel(channel) orelse return @backingInt(Status.invalid_argument);
+    ctx: anytype,
+    comptime sendChunk: anytype,
+) i32 {
     if (count > 0 and slices == null) return @backingInt(Status.invalid_argument);
     if (sent_out) |out| out.* = 0;
     if (count == 0) return @backingInt(Status.ok);
@@ -433,7 +495,7 @@ pub export fn perseus_nethernet_send_batch(
             stackBuf[i] = if (item.len == 0) &.{} else item.ptr.?[0..item.len];
         }
 
-        const sent = h.nn.sendBatch(remote_id, connection_id, ch, stackBuf[0..chunkLen]) catch |err| {
+        const sent = sendChunk(ctx, stackBuf[0..chunkLen]) catch |err| {
             if (sent_out) |out| out.* = totalSent;
             return mapError(err);
         };
@@ -444,6 +506,31 @@ pub export fn perseus_nethernet_send_batch(
 
     if (sent_out) |out| out.* = totalSent;
     return @backingInt(Status.ok);
+}
+
+pub export fn perseus_nethernet_send_batch(
+    handle: ?*NetherNetHandle,
+    remote_id: u64,
+    connection_id: u64,
+    channel: u8,
+    slices: ?[*]const PerseusSlice,
+    count: usize,
+    sent_out: ?*usize,
+) callconv(.c) i32 {
+    const h = handle orelse return @backingInt(Status.invalid_argument);
+    const ch = decodeChannel(channel) orelse return @backingInt(Status.invalid_argument);
+    const Ctx = struct { nn: *NetherNet, remoteId: u64, connId: u64, ch: NetherNetDataChannel };
+    return sendSlicesBatch(
+        slices,
+        count,
+        sent_out,
+        Ctx{ .nn = &h.nn, .remoteId = remote_id, .connId = connection_id, .ch = ch },
+        struct {
+            fn call(c: Ctx, batch: []const []const u8) !usize {
+                return c.nn.sendBatch(c.remoteId, c.connId, c.ch, batch);
+            }
+        }.call,
+    );
 }
 
 pub export fn perseus_nethernet_create_answer(
@@ -486,6 +573,222 @@ pub export fn perseus_nethernet_get_ports(
         .rtc_port = h.nn.webrtc.localPort(),
     };
     return @backingInt(Status.ok);
+}
+
+fn optionalCStringSlice(value: ?[*:0]const u8) ?[]const u8 {
+    const ptr = value orelse return null;
+    const slice = std.mem.span(ptr);
+    if (slice.len == 0) return null;
+    return slice;
+}
+
+fn clientDataTrampoline(
+    channel: NetherNetDataChannel,
+    data: []const u8,
+    context: ?*anyopaque,
+) void {
+    const handle: *NetherNetClientHandle = @ptrCast(@alignCast(context orelse return));
+    const cb = handle.callback.load(.acquire) orelse return;
+    const userData = handle.userData.load(.acquire);
+    const ch: u8 = switch (channel) {
+        .Reliable => 0,
+        .Unreliable => 1,
+    };
+    cb(ch, data.ptr, data.len, userData);
+}
+
+fn clientStateTrampoline(
+    event: NetherNetPeerEvent,
+    context: ?*anyopaque,
+) void {
+    const handle: *NetherNetClientHandle = @ptrCast(@alignCast(context orelse return));
+    const cb = handle.stateCallback.load(.acquire) orelse return;
+    const userData = handle.stateUserData.load(.acquire);
+    cb(@backingInt(event), userData);
+}
+
+pub export fn perseus_nethernet_client_create(
+    network_id: u64,
+    rtc_address: ?[*:0]const u8,
+    out_handle: ?*?*NetherNetClientHandle,
+) callconv(.c) i32 {
+    const outPtr = out_handle orelse return @backingInt(Status.invalid_argument);
+    outPtr.* = null;
+
+    const defaults: NetherNetClientOptions = .{};
+    const rtcAddress = parseOptionalAddress(rtc_address, defaults.rtcAddress) catch {
+        return @backingInt(Status.invalid_argument);
+    };
+
+    const handle = allocator.create(NetherNetClientHandle) catch return @backingInt(Status.out_of_memory);
+    defer if (outPtr.* == null) allocator.destroy(handle);
+
+    handle.lifecycle = .init;
+    handle.callDone = .init;
+    handle.callState = .init(0);
+    handle.callback = .init(null);
+    handle.userData = .init(null);
+    handle.stateCallback = .init(null);
+    handle.stateUserData = .init(null);
+    handle.threaded = std.Io.Threaded.init(allocator, .{});
+    defer if (outPtr.* == null) handle.threaded.deinit();
+
+    handle.client = NetherNetClient.init(handle.threaded.io(), allocator, .{
+        .networkId = network_id,
+        .rtcAddress = rtcAddress,
+    }) catch |err| return mapError(err);
+
+    outPtr.* = handle;
+    return @backingInt(Status.ok);
+}
+
+pub export fn perseus_nethernet_client_destroy(handle: ?*NetherNetClientHandle) callconv(.c) void {
+    const h = handle orelse return;
+    const io = h.threaded.io();
+
+    _ = h.callState.fetchOr(NetherNetClientHandle.destroyingBit, .acq_rel);
+    h.client.disconnect();
+
+    if ((h.callState.load(.acquire) & ~NetherNetClientHandle.destroyingBit) > 0) {
+        h.lifecycle.lockUncancelable(io);
+        while ((h.callState.load(.acquire) & ~NetherNetClientHandle.destroyingBit) > 0) {
+            h.callDone.waitUncancelable(io, &h.lifecycle);
+        }
+        h.lifecycle.unlock(io);
+    }
+
+    h.client.deinit();
+    h.threaded.deinit();
+    allocator.destroy(h);
+}
+
+pub export fn perseus_nethernet_client_set_data_callback(
+    handle: ?*NetherNetClientHandle,
+    callback: ?ClientDataCallback,
+    user_data: ?*anyopaque,
+) callconv(.c) i32 {
+    const h = handle orelse return @backingInt(Status.invalid_argument);
+    if (!h.enterCall()) return @backingInt(Status.canceled);
+    defer h.leaveCall();
+
+    h.userData.store(user_data, .release);
+    h.callback.store(callback, .release);
+    h.client.setDataCallback(if (callback != null) clientDataTrampoline else null, if (callback != null) h else null);
+    return @backingInt(Status.ok);
+}
+
+pub export fn perseus_nethernet_client_set_state_callback(
+    handle: ?*NetherNetClientHandle,
+    callback: ?ClientStateCallback,
+    user_data: ?*anyopaque,
+) callconv(.c) i32 {
+    const h = handle orelse return @backingInt(Status.invalid_argument);
+    if (!h.enterCall()) return @backingInt(Status.canceled);
+    defer h.leaveCall();
+
+    h.stateUserData.store(user_data, .release);
+    h.stateCallback.store(callback, .release);
+    h.client.setStateCallback(if (callback != null) clientStateTrampoline else null, if (callback != null) h else null);
+    return @backingInt(Status.ok);
+}
+
+pub export fn perseus_nethernet_client_connect_http(
+    handle: ?*NetherNetClientHandle,
+    uri: ?[*:0]const u8,
+    verify_tls: u8,
+    timeout_ms: u32,
+) callconv(.c) i32 {
+    const h = handle orelse return @backingInt(Status.invalid_argument);
+    const uriSlice = optionalCStringSlice(uri) orelse return @backingInt(Status.invalid_argument);
+    if (!h.enterCall()) return @backingInt(Status.canceled);
+    defer h.leaveCall();
+
+    const defaults: HttpConnectOptions = .{ .host = "" };
+    h.client.connectHttpUri(uriSlice, .{
+        .host = "",
+        .verifyTls = verify_tls != 0,
+        .requestTimeoutMs = if (timeout_ms > 0) timeout_ms else defaults.requestTimeoutMs,
+        .negotiationTimeoutMs = if (timeout_ms > 0) timeout_ms else defaults.negotiationTimeoutMs,
+    }) catch |err| return mapError(err);
+
+    return @backingInt(Status.ok);
+}
+
+pub export fn perseus_nethernet_client_connect_lan(
+    handle: ?*NetherNetClientHandle,
+    remote_id: u64,
+    address: ?[*:0]const u8,
+    timeout_ms: u32,
+) callconv(.c) i32 {
+    const h = handle orelse return @backingInt(Status.invalid_argument);
+    if (remote_id == 0) return @backingInt(Status.invalid_argument);
+    const addrText = optionalCStringSlice(address) orelse return @backingInt(Status.invalid_argument);
+
+    const parsed = std.Io.net.IpAddress.parseLiteral(addrText) catch {
+        return @backingInt(Status.invalid_argument);
+    };
+    const defaults: LanConnectOptions = .{ .remoteId = remote_id, .address = parsed };
+
+    if (!h.enterCall()) return @backingInt(Status.canceled);
+    defer h.leaveCall();
+
+    h.client.connectLan(.{
+        .remoteId = remote_id,
+        .address = parsed,
+        .negotiationTimeoutMs = if (timeout_ms > 0) timeout_ms else defaults.negotiationTimeoutMs,
+    }) catch |err| return mapError(err);
+
+    return @backingInt(Status.ok);
+}
+
+pub export fn perseus_nethernet_client_send(
+    handle: ?*NetherNetClientHandle,
+    channel: u8,
+    data: ?[*]const u8,
+    len: usize,
+) callconv(.c) i32 {
+    const h = handle orelse return @backingInt(Status.invalid_argument);
+    const ch = decodeChannel(channel) orelse return @backingInt(Status.invalid_argument);
+    if (len > 0 and data == null) return @backingInt(Status.invalid_argument);
+
+    if (!h.enterCall()) return @backingInt(Status.canceled);
+    defer h.leaveCall();
+
+    const payload: []const u8 = if (len == 0) &.{} else data.?[0..len];
+    h.client.send(ch, payload) catch |err| return mapError(err);
+    return @backingInt(Status.ok);
+}
+
+pub export fn perseus_nethernet_client_send_batch(
+    handle: ?*NetherNetClientHandle,
+    channel: u8,
+    slices: ?[*]const PerseusSlice,
+    count: usize,
+    sent_out: ?*usize,
+) callconv(.c) i32 {
+    const h = handle orelse return @backingInt(Status.invalid_argument);
+    const ch = decodeChannel(channel) orelse return @backingInt(Status.invalid_argument);
+
+    if (!h.enterCall()) return @backingInt(Status.canceled);
+    defer h.leaveCall();
+
+    const Ctx = struct { client: *NetherNetClient, ch: NetherNetDataChannel };
+    return sendSlicesBatch(
+        slices,
+        count,
+        sent_out,
+        Ctx{ .client = &h.client, .ch = ch },
+        struct {
+            fn call(c: Ctx, batch: []const []const u8) !usize {
+                return c.client.sendBatch(c.ch, batch);
+            }
+        }.call,
+    );
+}
+
+pub export fn perseus_nethernet_client_disconnect(handle: ?*NetherNetClientHandle) callconv(.c) void {
+    const h = handle orelse return;
+    h.client.disconnect();
 }
 
 test "C API creates server, queries ports, validates send, and stops cleanly" {
