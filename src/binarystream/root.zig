@@ -479,4 +479,17 @@ pub const BinaryStream = struct {
 
         try self.writeU8(@truncate(remaining));
     }
+
+    pub inline fn sizeOfVarInt(value: anytype) usize {
+        const T = @TypeOf(value);
+        const info = @typeInfo(T).int;
+        return switch (info.signedness) {
+            .unsigned => (info.bits - 1 - @clz(value | 1)) / 7 + 1,
+            .signed => blk: {
+                const U = if (T == i32) u32 else u64;
+                const encoded: U = @bitCast((value << 1) ^ (value >> (info.bits - 1)));
+                break :blk (@bitSizeOf(U) - 1 - @clz(encoded | 1)) / 7 + 1;
+            },
+        };
+    }
 };
