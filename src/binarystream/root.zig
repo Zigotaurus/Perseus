@@ -278,10 +278,6 @@ pub const BinaryStream = struct {
         var bytes_read: u8 = 0;
 
         while (true) {
-            if (bytes_read >= 5) {
-                return error.VarIntTooBig;
-            }
-
             const byte = try self.readU8();
             result |= @as(u32, byte & 0x7f) << shift;
 
@@ -289,8 +285,11 @@ pub const BinaryStream = struct {
                 return result;
             }
 
-            shift += 7;
             bytes_read += 1;
+            if (bytes_read >= 5) {
+                return error.VarIntTooBig;
+            }
+            shift += 7;
         }
     }
 
@@ -404,10 +403,6 @@ pub const BinaryStream = struct {
         var bytes_read: u8 = 0;
 
         while (true) {
-            if (bytes_read >= 10) {
-                return error.VarIntTooBig;
-            }
-
             const byte = try self.readU8();
 
             result |= @as(u64, byte & 0x7F) << shift;
@@ -417,6 +412,9 @@ pub const BinaryStream = struct {
                 return result;
             }
 
+            if (bytes_read >= 10) {
+                return error.VarIntTooBig;
+            }
             shift += 7;
         }
     }
