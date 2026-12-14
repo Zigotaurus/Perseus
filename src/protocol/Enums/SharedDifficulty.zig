@@ -1,0 +1,9 @@
+pub const SharedDifficulty = enum(i32) {
+    Peaceful = 0,
+    Easy = 1,
+    Normal = 2,
+    Hard = 3,
+    Count = 4,
+    Unknown = 5,
+    _,
+};
