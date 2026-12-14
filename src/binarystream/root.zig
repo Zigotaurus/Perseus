@@ -90,9 +90,7 @@ pub const BinaryStream = struct {
 
     pub inline fn readZigZag(self: *Self) !i32 {
         const value = try self.readVarUint32();
-        var decoded: i32 = @intCast(value >> 1);
-        if ((value & 1) != 0) decoded = ~decoded;
-        return decoded;
+        return @bitCast((value >> 1) ^ (0 -% (value & 1)));
     }
 
     pub inline fn writeZigZag(self: *Self, value: i32) !void {
@@ -273,9 +271,12 @@ pub const BinaryStream = struct {
 
     /// Reads a Uint32 VarInt.
     pub inline fn readVarUint32(self: *Self) !u32 {
-        var result: u32 = 0;
-        var shift: u5 = 0;
-        var bytes_read: u8 = 0;
+        const first = try self.readU8();
+        if (first < 0x80) return first;
+
+        var result: u32 = first & 0x7f;
+        var shift: u5 = 7;
+        var bytes_read: u8 = 1;
 
         while (true) {
             const byte = try self.readU8();
