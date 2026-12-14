@@ -85,10 +85,11 @@ pub const CompoundTag = struct {
         try state.enterContainer();
         defer state.leaveContainer();
 
-        var tags: std.ArrayList(Tag) = .empty;
+        var tags: []Tag = &.{};
+        var count: usize = 0;
         errdefer {
-            for (tags.items) |item| item.deinit(options.allocator);
-            tags.deinit(options.allocator);
+            for (tags[0..count]) |item| item.deinit(options.allocator);
+            if (tags.len != 0) options.allocator.free(tags);
         }
 
         while (true) {
@@ -104,10 +105,16 @@ pub const CompoundTag = struct {
             var tag = try Tag.readPayloadWithState(kind, stream, options, state);
             errdefer tag.deinit(options.allocator);
             tag.setName(name);
-            try tags.append(options.allocator, tag);
+
+            if (count == tags.len) {
+                tags = try options.allocator.realloc(tags, if (tags.len == 0) 8 else tags.len * 2);
+            }
+            tags[count] = tag;
+            count += 1;
         }
 
-        return .{ .tags = try tags.toOwnedSlice(options.allocator) };
+        if (count == 0) return .{ .tags = &.{} };
+        return .{ .tags = try options.allocator.realloc(tags, count) };
     }
 
     pub fn deinit(self: CompoundTag, allocator: std.mem.Allocator) void {
